@@ -38,10 +38,10 @@ def prepend_path(env, *directories):
     return {**env, "PATH": os.pathsep.join(values)}
 
 
-def executable(name, bin_dir=None):
+def executable(name, bin_dir=None, *, path=None):
     """An explicit SDK is authoritative. Never fill gaps from a different SDK."""
     if bin_dir is None:
-        found = shutil.which(name)
+        found = shutil.which(name, path=path)
         if found:
             return Path(found)
     else:
@@ -52,14 +52,14 @@ def executable(name, bin_dir=None):
     raise ValueError(f"Missing build tool {name} in {where}")
 
 
-def cmake_compilers(*, cc="gcc", cxx="g++", bin_dir=None, build=None, ninja=None):
+def cmake_compilers(*, cc="gcc", cxx="g++", bin_dir=None, build=None, ninja=None, path=None):
     """Pass explicit names (including extensions for an explicit SDK) or None to omit a language."""
     result = {}
     for variable, name in (("CMAKE_C_COMPILER", cc), ("CMAKE_CXX_COMPILER", cxx),
                            ("CMAKE_MAKE_PROGRAM", ninja)):
         if name is None:
             continue
-        tool = executable(name, bin_dir)
+        tool = executable(name, bin_dir, path=path)
         value = compiler_path(Path(build), variable, tool) if build is not None else tool.as_posix()
         result[variable] = value
     return cmake_compiler_args(cc=result.get("CMAKE_C_COMPILER"), cxx=result.get("CMAKE_CXX_COMPILER"),
