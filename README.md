@@ -63,3 +63,27 @@ Pass the hashtable from `Get-RecompChildEnvironment -Directories ...` to
 
 Compiler and cache selection originated in recomp-platform-core. The Visual Studio selector
 comes from 3dsllr and cross-build support from segagenesisrecomp.
+
+## Developer dependency cache
+
+Use `fetch_pinned(url, sha256, destination)` for a public build input.
+Select a cache filename per immutable artifact or put the full digest
+above a stable filename. Concurrent callers must agree on its digest.
+Every hit is rehashed. Downloads stream into a temporary sibling and
+replace the cache file only after the digest matches. A caller can set
+`max_bytes` and `executable=True`. The default is one attempt. Higher-level
+download tools keep their own retry policies.
+
+`extract_pinned(archive, sha256, destination, required=...)` verifies
+the open file, expands ZIP or tar into a fresh sibling directory and
+checks required relative files before renaming. ZIP preserves executable
+flags. Tar uses the Python data filter and permits internal symbolic
+links only with `allow_links=True`. The optional `skip` predicate selects
+tar members to omit before `strip_components` is applied. Existing output
+directories are never removed. The caller owns its cache and any source
+preparation steps. Gradle retains its pinned ZIP and checks the expanded
+tree against it before reuse. An inconsistent legacy tree is left alone.
+A corrupt digest directory is reported for repair.
+
+Keep player inputs, private downloads, credentials and signing keys out
+of this cache. These functions run in developer tools only.

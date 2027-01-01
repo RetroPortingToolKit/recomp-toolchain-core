@@ -2,12 +2,14 @@
 import argparse
 import hashlib
 import re
+import stat
+import tarfile
 import tempfile
 import urllib.request
 import subprocess
 import zipfile
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 
 
@@ -168,28 +170,132 @@ def cmake_compiler_args(*, cc=None, cxx=None, ninja=None, launcher=None):
     return [f"-DCMAKE_{key}={value}" for key, value in options if value]
 
 
-def fetch_pinned(url, digest, destination):
-    """Verify cached and downloaded build inputs before first use."""
+def _check_digest(digest):
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+        raise ValueError("Expected a pinned SHA-256")
+    return digest.lower()
+
+
+def _digest(stream):
+    sha = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        sha.update(block)
+    return sha.hexdigest()
+
+
+def file_sha256(path):
+    with Path(path).open("rb") as stream:
+        return _digest(stream)
+
+
+def fetch_pinned(url, digest, destination, *, executable=False, max_bytes=None):
+    """Reuse only matching bytes. A bad or incomplete transfer never replaces a cache entry."""
+    digest = _check_digest(digest)
     path = Path(destination)
-
-    def matches(candidate):
-        sha = hashlib.sha256()
-        with candidate.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                sha.update(block)
-        return sha.hexdigest() == digest.lower()
-
-    if path.is_file() and matches(path):
-        return path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
-        partial = Path(folder) / path.name
-        with urllib.request.urlopen(url) as source, partial.open("wb") as target:
-            shutil.copyfileobj(source, target, 1024 * 1024)
-        if not matches(partial):
-            raise ValueError(f"SHA-256 mismatch for {path.name}")
-        partial.replace(path)
+    if path.is_symlink():
+        raise ValueError(f"Cache entry is a link: {path}")
+    if not (path.is_file() and (max_bytes is None or path.stat().st_size <= max_bytes)
+            and file_sha256(path) == digest):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+            partial = Path(folder) / path.name
+            sha = hashlib.sha256()
+            with urllib.request.urlopen(url) as source, partial.open("xb") as target:
+                while block := source.read(1024 * 1024):
+                    if max_bytes is not None and target.tell() + len(block) > max_bytes:
+                        raise ValueError(f"Download too large: {path.name}")
+                    sha.update(block)
+                    target.write(block)
+            if sha.hexdigest() != digest:
+                raise ValueError(f"SHA-256 mismatch for {path.name}")
+            partial.replace(path)
+    if executable:
+        path.chmod(0o755)
     return path
+
+
+def _member(name, strip=0):
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts or ":" in name or "\\" in name or "\0" in name:
+        raise ValueError(f"Unsafe dependency member: {name!r}")
+    if os.name == "nt" and any(part.endswith((" ", ".")) or Path(part).is_reserved()
+                               for part in path.parts):
+        raise ValueError(f"Invalid Windows member: {name!r}")
+    return Path(*path.parts[strip:]) if len(path.parts) > strip else None
+
+
+def _unpack(stream, root, strip, skip, allow_links):
+    seen = set()
+
+    def relative(name, directory):
+        path = _member(name, strip)
+        if path is None:
+            if not directory:
+                raise ValueError(f"Missing filename after stripping: {name}")
+            return None
+        if path in seen:
+            raise ValueError(f"Duplicate dependency member: {name}")
+        seen.add(path)
+        return path
+
+    if zipfile.is_zipfile(stream):
+        stream.seek(0)
+        with zipfile.ZipFile(stream) as bundle:
+            for item in bundle.infolist():
+                mode = item.external_attr >> 16
+                if stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR):
+                    raise ValueError(f"Unsupported ZIP member: {item.filename}")
+                path = relative(item.filename, item.is_dir())
+                if path is None:
+                    continue
+                target = root / path
+                if item.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.open(item) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output, 1024 * 1024)
+                if mode & 0o111:
+                    target.chmod(0o755)
+        return
+    stream.seek(0)
+    with tarfile.open(fileobj=stream, mode="r:*") as bundle:
+        for item in bundle:
+            if skip and skip(item):
+                continue
+            path = relative(item.name, item.isdir())
+            if path is None:
+                continue
+            if not (item.isfile() or item.isdir() or (allow_links and item.issym())):
+                raise ValueError(f"Unsupported tar member: {item.name}")
+            item.name = path.as_posix()
+            bundle.extract(item, root, filter="data")
+
+
+def extract_pinned(archive, digest, destination, *, required=(), strip_components=0,
+                   skip=None, allow_links=False):
+    """Verify and unpack to a fresh directory beside the destination before publication."""
+    digest = _check_digest(digest)
+    target = Path(destination)
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(target)
+    if strip_components < 0:
+        raise ValueError("Invalid component count")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with Path(archive).open("rb") as stream:
+        if _digest(stream) != digest:
+            raise ValueError(f"SHA-256 mismatch for {Path(archive).name}")
+        stream.seek(0)
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            root = Path(tmp) / "unpack"
+            root.mkdir()
+            _unpack(stream, root, strip_components, skip, allow_links)
+            for name in required:
+                path = _member(str(name).replace(os.sep, "/"))
+                if path is None or not (root / path).is_file():
+                    raise ValueError(f"Missing dependency file: {name}")
+            root.rename(target)
+    return target
 
 
 def android_sdk(directory, ndk_version, *, env=None, cmake_version=None):
@@ -208,25 +314,49 @@ def android_sdk(directory, ndk_version, *, env=None, cmake_version=None):
     return sdk.resolve()
 
 
+def _matches_zip(archive, directory):
+    """Check the expanded tools, including extra files on the Java classpath."""
+    if not directory.is_dir() or directory.is_symlink() or directory.parent.is_symlink():
+        return False
+    expected = set()
+    with zipfile.ZipFile(archive) as bundle:
+        for item in bundle.infolist():
+            parts = _member(item.filename)
+            if not parts or parts.parts[0] != directory.name:
+                return False
+            if item.is_dir():
+                continue
+            relative = _member(item.filename, 1)
+            if not relative or relative in expected:
+                return False
+            expected.add(relative)
+            path = directory / relative
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != item.file_size:
+                return False
+            with bundle.open(item) as stream:
+                if _digest(stream) != file_sha256(path):
+                    return False
+    return expected == {p.relative_to(directory) for p in directory.rglob("*")
+                        if p.is_file() or p.is_symlink()}
+
+
 def gradle_distribution(cache, version, digest):
+    if not re.fullmatch(r"[0-9][0-9A-Za-z.-]*", version):
+        raise ValueError("Invalid Gradle version")
     cache = Path(cache).resolve()
-    directory = cache / ("gradle-" + version)
-    if (directory / "bin/gradle").is_file():
-        return directory
-    archive = cache / (directory.name + "-bin.zip")
+    name = "gradle-" + version
+    archive = cache / (name + "-bin.zip")
     fetch_pinned("https://services.gradle.org/distributions/" + archive.name, digest, archive)
-    with tempfile.TemporaryDirectory(dir=cache) as folder:
-        extracted = Path(folder) / directory.name
-        with zipfile.ZipFile(archive) as bundle:
-            for item in bundle.infolist():
-                if not (Path(folder) / item.filename).resolve().is_relative_to(extracted.resolve()):
-                    raise ValueError("Invalid Gradle archive path")
-            bundle.extractall(folder)
-        if not (extracted / "bin/gradle").is_file():
-            raise ValueError("Gradle distribution is incomplete")
-        extracted.rename(directory)
-    archive.unlink()
-    return directory
+    for directory in (cache / name, cache / digest / name):
+        if (directory / "bin/gradle").is_file() and _matches_zip(archive, directory):
+            return directory
+    target = cache / digest
+    try:
+        extract_pinned(archive, digest, target, required=[name + "/bin/gradle"])
+    except FileExistsError:
+        if not (target / name / "bin/gradle").is_file() or not _matches_zip(archive, target / name):
+            raise ValueError(f"Invalid cached Gradle distribution: {target}")
+    return target / name
 
 
 def switch_toolchain(cmake, build, env=None):
