@@ -1,0 +1,10 @@
+/.gradle/
+**/.gradle/
+**/.cxx/
+**/build/
+**/local.properties
+*.keystore
+*.jks
+*.apk
+*.nro
+__pycache__/
