@@ -1,6 +1,7 @@
 """Resolve host tools for an engine-selected CMake toolchain."""
 import argparse
 import hashlib
+import re
 import tempfile
 import urllib.request
 import subprocess
@@ -16,75 +17,148 @@ def compiler_path(build, variable, executable):
     CMake treats a changed spelling as a toolchain switch and discards cached
     title inputs, even on Windows where gcc.exe and gcc.EXE are the same file.
     """
-    compiler = Path(executable).resolve(strict=True)
-    cache = build / 'CMakeCache.txt'
+    # Resolve only for comparison. A driver such as clang++ selects its
+    # language from argv[0], even when it is a symlink to clang.
+    compiler = Path(executable).absolute()
+    compiler.stat()
+    cache = Path(build) / 'CMakeCache.txt'
     if cache.is_file():
         for line in cache.read_text(encoding='utf-8').splitlines():
             if line.startswith(variable + ':') and '=' in line:
                 previous = line.split('=', 1)[1]
                 try:
-                    if os.path.samefile(previous, compiler):
+                    if Path(previous).is_absolute() and os.path.samefile(previous, compiler):
                         return previous
                 except OSError:
                     pass
     return compiler.as_posix()
 
 
+def _env_key(name):
+    return name.upper() if os.name == "nt" else name
+
+
+def _environment(env):
+    # vcvars and the parent process can use different casing for Path.
+    return {_env_key(k): v for k, v in (os.environ if env is None else env).items()}
+
+
 def prepend_path(env, *directories):
     """Return a child environment with caller-selected search order."""
+    child = dict(env)
     values = [os.fspath(d) for d in directories if d]
-    if env.get("PATH"):
-        values.append(env["PATH"])
-    return {**env, "PATH": os.pathsep.join(values)}
+    inherited = _environment(child).get("PATH")
+    if inherited:
+        values.append(inherited)
+    child = {k: v for k, v in child.items() if _env_key(k) != "PATH"}
+    child["PATH"] = os.pathsep.join(values)
+    return child
 
 
-def executable(name, bin_dir=None, *, path=None):
+def _child(root, name):
+    """Reject lexical escapes and links outside a selected tool directory."""
+    root = Path(root)
+    candidate = root / name
+    base = Path(os.path.abspath(root))
+    try:
+        Path(os.path.abspath(candidate)).relative_to(base)
+        candidate.resolve().relative_to(root.resolve())
+    except (ValueError, OSError, RuntimeError) as error:
+        raise ValueError(f"{name} escapes selected directory {root}") from error
+    return candidate
+
+
+def sdk_directory(explicit=None, *, env_names=(), candidates=(), required=(), env=None, label="SDK"):
+    """Select the first complete fallback, or require the named override to work."""
+    child = _environment(env)
+    selected = explicit or next((child[_env_key(k)] for k in env_names if child.get(_env_key(k))), None)
+    required = tuple(required)
+    for directory in ([selected] if selected else candidates):
+        if not directory:
+            continue
+        root = Path(directory)
+        if root.is_dir() and all(_child(root, name).exists() for name in required):
+            return root.absolute()
+    raise ValueError(f"Missing or incomplete {label}: {selected or 'no matching candidate'}"
+                     + (f" (requires {', '.join(map(str, required))})" if required else ""))
+
+
+def executable(name, bin_dir=None, *, path=None, env=None):
     """An explicit SDK is authoritative. Never fill gaps from a different SDK."""
     if bin_dir is None:
+        if path is None and env is not None:
+            path = _environment(env).get("PATH", "")
         found = shutil.which(name, path=path)
         if found:
             return Path(found)
     else:
-        candidate = Path(bin_dir) / name
+        candidate = _child(bin_dir, name)
+        if os.name == "nt" and not candidate.suffix and not candidate.is_file():
+            candidate = _child(bin_dir, os.fspath(name) + ".exe")
         if candidate.is_file():
             return candidate
     where = "PATH" if bin_dir is None else bin_dir
     raise ValueError(f"Missing build tool {name} in {where}")
 
 
-def cmake_compilers(*, cc="gcc", cxx="g++", bin_dir=None, build=None, ninja=None, path=None):
-    """Pass explicit names (including extensions for an explicit SDK) or None to omit a language."""
-    result = {}
-    for variable, name in (("CMAKE_C_COMPILER", cc), ("CMAKE_CXX_COMPILER", cxx),
-                           ("CMAKE_MAKE_PROGRAM", ninja)):
+def _cmake_flag(key, tool, build):
+    variable = "CMAKE_" + key
+    value = compiler_path(build, variable, tool) if build is not None else tool.as_posix()
+    return f"-D{variable}={value}"
+
+
+def cmake_compilers(*, cc="gcc", cxx="g++", bin_dir=None, build=None, ninja=None,
+                    launcher=None, path=None, env=None):
+    """Resolve each requested tool, keeping cached paths for the same executable."""
+    result = []
+    for key, name in (("C_COMPILER", cc), ("CXX_COMPILER", cxx), ("MAKE_PROGRAM", ninja),
+                      ("C_COMPILER_LAUNCHER", launcher if cc else None),
+                      ("CXX_COMPILER_LAUNCHER", launcher if cxx else None)):
         if name is None:
             continue
-        tool = executable(name, bin_dir, path=path)
-        value = compiler_path(Path(build), variable, tool) if build is not None else tool.as_posix()
-        result[variable] = value
-    return cmake_compiler_args(cc=result.get("CMAKE_C_COMPILER"), cxx=result.get("CMAKE_CXX_COMPILER"),
-                               ninja=result.get("CMAKE_MAKE_PROGRAM"))
-
-
-def optional_tools(*, ninja=True, ccache=True):
-    result = []
-    if ninja and (path := shutil.which("ninja")):
-        result.append(f"-DCMAKE_MAKE_PROGRAM={Path(path).as_posix()}")
-    if ccache and (path := shutil.which("ccache")):
-        result.extend(f"-DCMAKE_{lang}_COMPILER_LAUNCHER={Path(path).as_posix()}"
-                      for lang in ("C", "CXX"))
+        tool = executable(name, bin_dir, path=path, env=env)
+        result.append(_cmake_flag(key, tool, build))
     return result
 
 
-def compiler_name(*names, bin_dir=None):
+def optional_tools(*, ninja=True, ccache=True, bin_dir=None, build=None, path=None, env=None):
+    """Optional tools are omitted if absent from the selected search scope."""
+    result = []
+    for enabled, name, keys in (
+        (ninja, "ninja", ("MAKE_PROGRAM",)),
+        (ccache, "ccache", ("C_COMPILER_LAUNCHER", "CXX_COMPILER_LAUNCHER")),
+    ):
+        if not enabled:
+            continue
+        try:
+            tool = executable(name, bin_dir, path=path, env=env)
+        except ValueError:
+            continue
+        for key in keys:
+            result.append(_cmake_flag(key, tool, build))
+    return result
+
+
+def compiler_name(*names, bin_dir=None, path=None, env=None):
     """Return the first available spelling in the engine's preferred order."""
     for name in names:
         try:
-            executable(name, bin_dir)
+            executable(name, bin_dir, path=path, env=env)
         except ValueError:
             continue
         return name
     raise ValueError(f"No available compiler from {names} in {bin_dir or 'PATH'}")
+
+
+def host_cmake(name="cmake", *, minimum="3.24", bin_dir=None, env=None, path=None):
+    """Resolve and check the host CMake used to configure a cross build."""
+    tool = executable(name, bin_dir, env=env, path=path).absolute()
+    child = _environment(env) if env is not None else None
+    output = subprocess.check_output([tool, "--version"], text=True, env=child)
+    match = re.search(r"^cmake version (\d+(?:\.\d+)+)", output, re.MULTILINE)
+    if not match or tuple(map(int, match[1].split("."))) < tuple(map(int, minimum.split("."))):
+        raise ValueError(f"Require CMake {minimum} or later at {tool}")
+    return tool, match[1]
 
 
 def cmake_compiler_args(*, cc=None, cxx=None, ninja=None, launcher=None):
@@ -118,11 +192,20 @@ def fetch_pinned(url, digest, destination):
     return path
 
 
-def android_sdk(directory, ndk_version):
-    sdk = directory or os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
-    if not sdk or not (Path(sdk) / "ndk" / ndk_version).is_dir():
-        raise ValueError(f"Install Android NDK {ndk_version} in the selected SDK")
-    return Path(sdk).resolve()
+def android_sdk(directory, ndk_version, *, env=None, cmake_version=None):
+    child = _environment(env)
+    home, root = child.get("ANDROID_HOME"), child.get("ANDROID_SDK_ROOT")
+    if not directory and home and root and Path(home).resolve() != Path(root).resolve():
+        raise ValueError("ANDROID_HOME and ANDROID_SDK_ROOT point to different SDKs")
+    sdk = sdk_directory(directory, env_names=("ANDROID_HOME", "ANDROID_SDK_ROOT"),
+                        env=env, label="Android SDK")
+    for component, version in (("ndk", ndk_version), ("cmake", cmake_version)):
+        if component == "cmake" and version is None:
+            continue
+        if (not version or Path(version).name != version or version == ".."
+                or not _child(sdk, Path(component) / version).is_dir()):
+            raise ValueError(f"Install Android {component.upper()} {version} in the selected SDK")
+    return sdk.resolve()
 
 
 def gradle_distribution(cache, version, digest):
@@ -180,7 +263,24 @@ def main():
     parser.add_argument("--bin-dir", type=Path)
     parser.add_argument("--build", type=Path)
     parser.add_argument("--ninja")
-    for flag in cmake_compilers(**vars(parser.parse_args())):
+    parser.add_argument("--launcher")
+    parser.add_argument("--env-name", action="append", default=[])
+    parser.add_argument("--candidate", action="append", type=Path, default=[])
+    languages = parser.add_mutually_exclusive_group()
+    languages.add_argument("--c-only", action="store_true")
+    languages.add_argument("--cxx-only", action="store_true")
+    args = vars(parser.parse_args())
+    if args.pop("c_only"):
+        args["cxx"] = None
+    if args.pop("cxx_only"):
+        args["cc"] = None
+    names, candidates = args.pop("env_name"), args.pop("candidate")
+    if names or candidates:
+        tools = [args[k] for k in ("cc", "cxx", "ninja", "launcher") if args[k]]
+        if os.name == "nt":
+            tools = [name if Path(name).suffix else name + ".exe" for name in tools]
+        args["bin_dir"] = sdk_directory(args["bin_dir"], env_names=names, candidates=candidates, required=tools)
+    for flag in cmake_compilers(**args):
         print(flag)
 
 
